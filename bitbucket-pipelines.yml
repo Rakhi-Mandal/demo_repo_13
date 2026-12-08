@@ -1,0 +1,31 @@
+# Bitbucket Pipelines definition created by Qualibrix.
+# Start it from the Bitbucket dialog in Qualibrix, or in Bitbucket:
+# Pipelines > Run pipeline > Branch > Custom: playwright-tests
+image: node:20
+
+pipelines:
+  custom:
+    playwright-tests:
+      - variables:
+          - name: TARGET
+            default: regression
+          - name: BROWSER
+            default: chromium
+            allowed-values:
+              - chromium
+              - msedge
+              - firefox
+              - webkit
+      - step:
+          name: Playwright tests
+          caches:
+            - node
+          script:
+            - node --version && npm --version && npm ci
+            - 'npx playwright install --with-deps $([ "$BROWSER" = "chromium" ] && echo chrome || echo "$BROWSER")'
+            - 'PLAYWRIGHT_HTML_OPEN=never npx playwright test $(echo "$TARGET" | tr "," " ") --project="$BROWSER"'
+          artifacts:
+            - test-results/**
+            - playwright-report/**
+            - allure-results/**
+            - allure-report/**
