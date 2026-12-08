@@ -79,6 +79,24 @@ function readHealEntries(healLogPath) {
   }
 }
 
+// The healer logs every heal it makes. The same locator, on the same line of the same
+// test, healed to the same replacement is ONE locator however many times that was logged:
+// a retried test heals it again, and so does a step that runs twice (a loop, a helper).
+// Keeps the first entry of each (and the entries themselves, which failedStepOf matches
+// by identity).
+function distinctHeals(entries) {
+  const seen = new Set();
+  return entries.filter(entry => {
+    const key = [
+      entry.test_title, entry.project_name, entry.spec_file, entry.spec_line, entry.action,
+      entry.original_locator, entry.healed_locator, entry.status === 'heal_failed' ? (entry.reason_code || entry.reason) : '',
+    ].map(part => String(part == null ? '' : part)).join('\u0000');
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 // A heal that worked: a new locator was written, or (no locator could be written) the
 // element the healer found was used directly.
 function isHealedEntry(entry) {
@@ -89,12 +107,12 @@ function isHealedEntry(entry) {
 
 // Locators the healer replaced in this run.
 function readHealedLocators(healLogPath) {
-  return readHealEntries(healLogPath).filter(isHealedEntry);
+  return distinctHeals(readHealEntries(healLogPath).filter(isHealedEntry));
 }
 
 // Heals that were tried and did not work, with the reason the healer gave.
 function readFailedHeals(healLogPath) {
-  return readHealEntries(healLogPath).filter(entry => entry.status === 'heal_failed');
+  return distinctHeals(readHealEntries(healLogPath).filter(entry => entry.status === 'heal_failed'));
 }
 
 // Titles compared the way Allure keeps them: allure-playwright collapses runs of spaces in
@@ -309,8 +327,8 @@ function summarizeResults(resultsDir, healLogPath) {
 
   // Read once: failedStepOf matches entries by identity.
   const healEntries = readHealEntries(healLogPath);
-  const healedEntries = healEntries.filter(isHealedEntry);
-  const failedHealEntries = healEntries.filter(entry => entry.status === 'heal_failed');
+  const healedEntries = distinctHeals(healEntries.filter(isHealedEntry));
+  const failedHealEntries = distinctHeals(healEntries.filter(entry => entry.status === 'heal_failed'));
   const totals = emptyCounts();
   const modules = new Map();
   const specs = new Map();
