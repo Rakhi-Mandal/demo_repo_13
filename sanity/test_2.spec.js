@@ -12,6 +12,7 @@ test("Test case id: TC-0121 - sign in with email  @sanity", async ({ page }) => 
   const emailInput = page.locator("xpath=//input[@name='email']");
   await expect(emailInput).toBeEditable();
   await emailInput.fill(testData.email);
+   console.log(testData.email)
 
   const passwordInput = page.locator("xpath=//input[@name='password']");
   await expect(passwordInput).toBeEditable();
