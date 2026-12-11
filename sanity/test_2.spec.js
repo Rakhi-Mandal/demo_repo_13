@@ -3,6 +3,7 @@ import testData from '../test-data.json';
 
 test("Test case id: TC-0121 - sign in with email  @sanity", async ({ page }) => {
   await page.goto(testData.url);
+  
   await page.waitForLoadState('domcontentloaded');
 
   const signInWithEmailButton = page.locator("xpath=//button[@data-cy='btnLoginVisible']");
