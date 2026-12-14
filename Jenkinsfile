@@ -103,7 +103,10 @@ async function main() {
       body: JSON.stringify({ projectId, payload }),
       signal: AbortSignal.timeout(30000)
     });
-    if (!response.ok) throw new Error('HTTP ' + response.status + ' from ' + apiUrl + ' for ' + file);
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => '')).slice(0, 300);
+      throw new Error('HTTP ' + response.status + ' from ' + apiUrl + '/api/projects/dynamic-test-data (project ' + projectId + ') for ' + file + (detail ? ': ' + detail : ' (empty reply: this address may not be the Qualibrix backend)'));
+    }
     const result = await response.json();
     if (!result || typeof result.payload !== 'object') throw new Error('No payload in the answer for ' + file);
     fs.writeFileSync(file, JSON.stringify(result.payload, null, 2) + os.EOL);
