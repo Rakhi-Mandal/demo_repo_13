@@ -19,6 +19,9 @@ const { beginHealedSpecRun } = require('./prepare_healed_spec');
 // are reported by inline_healer.js and nothing else is printed by this layer.
 const console = Object.freeze({ log() {}, warn() {}, error() {} });
 
+// The @playwright/test file that was loaded (hideHealerFramesFromStacks needs the same copy).
+let resolvedPlaywrightEntry = null;
+
 function resolveProjectPlaywright() {
   const searchRoots = [process.cwd(), __dirname];
   for (const root of searchRoots) {
@@ -26,14 +29,46 @@ function resolveProjectPlaywright() {
     for (let index = 0; index < 12; index += 1) {
       try {
         const resolved = require.resolve('@playwright/test', { paths: [current] });
-        return require(resolved);
+        const loaded = require(resolved);
+        resolvedPlaywrightEntry = resolved;
+        return loaded;
       } catch (_) {}
       const parent = path.dirname(current);
       if (parent === current) break;
       current = parent;
     }
   }
+  try { resolvedPlaywrightEntry = require.resolve('@playwright/test'); } catch (_) {}
   return require('@playwright/test');
+}
+
+// Playwright records where every action was called from and shows that place in the
+// error, the editor and the debugger. It skips its own files when it does that, but
+// not this healer: every locator action goes through inline_healer.js, so a failing
+// step was shown inside the healer (runAction) instead of on the spec line that ran
+// it. Adding this folder to Playwright's list of hidden folders makes the first
+// frame the spec again. The list is replaced, not extended, so Playwright's own
+// folder is put back. HEAL_SHOW_INTERNAL_FRAMES=true leaves the healer frames
+// visible (for debugging the healer itself). Never allowed to break a run.
+function hideHealerFramesFromStacks() {
+  if (/^(1|true|on|yes)$/i.test(String(process.env.HEAL_SHOW_INTERNAL_FRAMES || '').trim())) return;
+  try {
+    if (!resolvedPlaywrightEntry) return;
+    const fromTestPackage = path.dirname(resolvedPlaywrightEntry);
+    const playwrightDir = path.dirname(require.resolve('playwright/package.json', { paths: [fromTestPackage] }));
+    const coreResolve = request => require.resolve(request, { paths: [playwrightDir] });
+    let setBoxedStackPrefixes = null;
+    for (const load of [
+      () => require(coreResolve('playwright-core/lib/coreBundle')).utils,  // Playwright 1.59 and newer
+      () => require(coreResolve('playwright-core/lib/utils')),             // older versions
+    ]) {
+      try {
+        const utils = load();
+        if (utils && typeof utils.setBoxedStackPrefixes === 'function') { setBoxedStackPrefixes = utils.setBoxedStackPrefixes; break; }
+      } catch (_) {}
+    }
+    if (setBoxedStackPrefixes) setBoxedStackPrefixes([playwrightDir, __dirname]);
+  } catch (_) {}
 }
 
 function findUp(relativeCandidates) {
@@ -54,6 +89,7 @@ function findUp(relativeCandidates) {
 
 const projectPlaywright = resolveProjectPlaywright();
 const { test: base, expect: baseExpect } = projectPlaywright;
+hideHealerFramesFromStacks();
 Object.assign(exports, projectPlaywright);
 // Keep these explicit assignments so Node can expose named exports to ESM specs.
 exports.test = projectPlaywright.test;
@@ -466,7 +502,50 @@ function warnWithoutConfig(testInfo) {
     'npx playwright test sanity/<name>.spec.js\n');
 }
 
+// Specs that open their own page - `page = await browser.newPage()` in beforeAll, a
+// shared page for a serial describe, `browser.newContext()` - never receive the `page`
+// fixture, so their page was plain Playwright and nothing on it healed. Pages made
+// through `browser` (and through a context made by it) are wrapped the same way.
+function healingPageFor(page) {
+  let info = null;
+  try { info = base.info(); } catch (_) {}
+  if (info) {
+    publishLatestEvidence();
+    beginHealedSpecRun(info.file);
+  }
+  const wrapped = createHealingPage(page, info, { testIdAttribute: (info && info.project && info.project.use && info.project.use.testIdAttribute) || undefined });
+  if (typeof installTransientMemory === 'function') installTransientMemory(page).catch(() => {});
+  return wrapped;
+}
+
+function healingContextFor(context) {
+  return new Proxy(context, {
+    get(target, property, receiver) {
+      const member = Reflect.get(target, property, receiver);
+      if (property === 'newPage' && typeof member === 'function') {
+        return async (...args) => healingPageFor(await member.apply(target, args));
+      }
+      return typeof member === 'function' ? member.bind(target) : member;
+    },
+  });
+}
+
+function healingBrowserFor(browser) {
+  return new Proxy(browser, {
+    get(target, property, receiver) {
+      const member = Reflect.get(target, property, receiver);
+      if (typeof member !== 'function') return member;
+      if (property === 'newPage') return async (...args) => healingPageFor(await member.apply(target, args));
+      if (property === 'newContext') return async (...args) => healingContextFor(await member.apply(target, args));
+      return member.bind(target);
+    },
+  });
+}
+
 exports.test = base.extend({
+  browser: [async ({ browser }, use) => {
+    await use(HEAL_ENABLED ? healingBrowserFor(browser) : browser);
+  }, { scope: 'worker' }],
   page: async ({ page, testIdAttribute }, use, testInfo) => {
     // Healing switched off: the plain Playwright page, untouched.
     if (!HEAL_ENABLED) { await use(page); return; }

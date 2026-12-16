@@ -5735,6 +5735,26 @@ async function explainGenuineAssertionFailure(error, { core, split, coreCount })
   return error;
 }
 
+// Playwright shows a failed step at the first frame of the error's stack that is not its
+// own. Assertions are checked from inside this file, so that frame was in the healer, not on
+// the spec line that wrote the assertion - an editor or debugger then opened the healer.
+// The healer's frames are taken out of a failed assertion's stack; the spec's frames (and
+// everything below them) stay. Nothing is removed when no frame outside this folder would be
+// left, or when HEAL_SHOW_INTERNAL_FRAMES=true (for debugging the healer itself).
+const SHOW_INTERNAL_FRAMES = /^(1|true|on|yes)$/i.test(String(process.env.HEAL_SHOW_INTERNAL_FRAMES || '').trim());
+function withoutHealerFrames(error) {
+  try {
+    if (SHOW_INTERNAL_FRAMES || !error || typeof error.stack !== 'string') return error;
+    const folder = process.platform === 'win32' ? __dirname.toLowerCase() : __dirname;
+    const isFrame = line => /^\s+at /.test(line);
+    const inHealer = line => isFrame(line) && (process.platform === 'win32' ? line.toLowerCase() : line).includes(folder);
+    const lines = error.stack.split('\n');
+    const kept = lines.filter(line => !inHealer(line));
+    if (kept.length !== lines.length && kept.some(isFrame)) error.stack = kept.join('\n');
+  } catch (_) {}
+  return error;
+}
+
 function createHealingExpect(baseExpect) {
   return new Proxy(baseExpect, {
     get(target, property, receiver) {
@@ -5770,7 +5790,7 @@ function createHealingExpect(baseExpect) {
           if (property === 'not') return wrapExpectation([...modifiers, 'not']);
           const member = Reflect.get(expectationTarget, property, receiver);
           if (typeof member !== 'function') return member;
-          return async (...matcherArgs) => {
+          const runMatcher = async (...matcherArgs) => {
             const locator = replacementFor(page, rawLocator);
             const action = { toBeVisible: 'visible', toBeEnabled: 'enabled', toBeEditable: 'editable' }[property];
             const options = matcherArgs[0];
@@ -5846,6 +5866,13 @@ function createHealingExpect(baseExpect) {
               // Do not substitute a loose isEnabled/isEditable probe for the
               // user's actual assertion. Validate the original matcher too.
               return checkAgain(healed);
+            }
+          };
+          return async (...matcherArgs) => {
+            try {
+              return await runMatcher(...matcherArgs);
+            } catch (error) {
+              throw withoutHealerFrames(error);
             }
           };
         },
