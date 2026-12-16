@@ -542,7 +542,198 @@ function healingBrowserFor(browser) {
   });
 }
 
+// ---- Fresh fake test data for every test ---------------------------------------------
+// The fields that carry fake values (FAKER_FIELDS build parameter or faker-fields.json) get
+// NEW values from @faker-js/faker before each test, so two tests - or the same test run
+// twice - never share one value. The values are replaced in place on the test-data.json
+// object the spec imported (the same module instance), only in this worker's memory.
+// Does nothing when no faker fields are set or @faker-js/faker is not installed.
+const refreshFakerTestData = (() => {
+  let faker = null;
+  let fakerChecked = false;
+  let fieldsCache;
+
+  function fakerFields() {
+    if (fieldsCache !== undefined) return fieldsCache;
+    let raw = String(process.env.FAKER_FIELDS || '').trim();
+    if (!raw) {
+      try { raw = fs.readFileSync(path.join(__dirname, '..', 'faker-fields.json'), 'utf8'); } catch (_) { raw = ''; }
+    }
+    raw = raw.replace(/^\uFEFF/, '').trim();
+    const fields = {};
+    try {
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(parsed)) {
+        for (const name of parsed) if (String(name).trim()) fields[String(name).trim()] = 'fake';
+      } else if (parsed && typeof parsed === 'object') {
+        for (const [name, mode] of Object.entries(parsed)) {
+          if (String(mode).trim().toLowerCase() !== 'normal') fields[name] = String(mode);
+        }
+      }
+    } catch (_) { /* unreadable settings: leave the data alone */ }
+    fieldsCache = Object.keys(fields).length ? fields : null;
+    return fieldsCache;
+  }
+
+  function loadFaker() {
+    if (!fakerChecked) {
+      fakerChecked = true;
+      try { faker = require('@faker-js/faker').faker; } catch (_) { faker = null; }
+    }
+    return faker;
+  }
+
+  function digits(count) {
+    return faker.string.numeric({ length: count, allowLeadingZeros: true });
+  }
+
+  function isDigit(ch) {
+    return ch >= '0' && ch <= '9';
+  }
+
+  // Replaces every digit by a random one and keeps everything else (letters, dashes,
+  // spaces, a leading +91), so the new value has the same format as the old one.
+  function maskDigits(text, keepCountryCode, firstDigits) {
+    let start = 0;
+    if (keepCountryCode && text.charAt(0) === '+') {
+      start = 1;
+      while (start < text.length && start < 4 && isDigit(text.charAt(start))) start += 1;
+    }
+    let out = text.slice(0, start);
+    let first = true;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text.charAt(i);
+      if (isDigit(ch)) {
+        out += first && firstDigits ? faker.helpers.arrayElement(firstDigits.split('')) : String(faker.number.int({ min: 0, max: 9 }));
+        first = false;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  function countDigits(text) {
+    let total = 0;
+    for (const ch of text) if (isDigit(ch)) total += 1;
+    return total;
+  }
+
+  function nameTokens(name) {
+    return String(name || '')
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .split(/[^A-Za-z0-9]+/)
+      .filter(Boolean)
+      .map((token) => token.toLowerCase());
+  }
+
+  // 'notes', 'emails', 'cities' count as 'note', 'email', 'city'.
+  function has(tokens, needles) {
+    const forms = new Set();
+    for (const token of tokens) {
+      forms.add(token);
+      if (token.length > 3 && token.endsWith('s')) forms.add(token.slice(0, -1));
+      if (token.length > 4 && token.endsWith('ies')) forms.add(token.slice(0, -3) + 'y');
+    }
+    return needles.some((needle) => forms.has(needle));
+  }
+
+  function numberLike(original) {
+    if (typeof original === 'number') {
+      const size = Math.max(2, String(Math.trunc(Math.abs(original))).length);
+      const whole = faker.number.int({ min: Math.pow(10, size - 1), max: Math.pow(10, size) - 1 });
+      return Number.isInteger(original) ? whole : Number((whole + faker.number.float({ min: 0, max: 0.99 })).toFixed(2));
+    }
+    if (typeof original === 'string' && countDigits(original) > 0) return maskDigits(original, false, '');
+    return digits(faker.number.int({ min: 2, max: 8 }));
+  }
+
+  function phoneLike(original) {
+    if (typeof original === 'number') return Number(faker.helpers.arrayElement(['6', '7', '8', '9']) + digits(9));
+    if (typeof original === 'string' && countDigits(original) >= 7) {
+      return maskDigits(original, true, (countDigits(original) === 10 || original.indexOf('+91') === 0) ? '6789' : '');
+    }
+    return faker.phone.number();
+  }
+
+  function makeValue(field, original) {
+    if (typeof original === 'boolean') return faker.datatype.boolean();
+    if (original !== null && typeof original === 'object') return original;
+
+    const tokens = nameTokens(field);
+    const text = typeof original === 'string' ? original : '';
+
+    // First: a password usually contains an @, which must not make it look like an email.
+    if (has(tokens, ['password', 'pwd', 'passwd', 'pass'])) return faker.internet.password({ length: 10 }) + 'Aa1@';
+    if (['username', 'login', 'loginname'].includes(tokens.join(''))) {
+      return (faker.internet.username || faker.internet.userName).call(faker.internet);
+    }
+
+    if (text.includes('://') || has(tokens, ['url', 'uri', 'link', 'website', 'web', 'domain', 'site', 'homepage', 'page'])) {
+      return faker.internet.url();
+    }
+    if (has(tokens, ['email', 'mail']) || text.includes('@')) return faker.internet.email();
+    if (has(tokens, ['postal', 'zip', 'postcode'])) {
+      if (typeof original === 'number') return Number(faker.string.numeric({ length: 6, allowLeadingZeros: false }));
+      return countDigits(text) > 0 ? maskDigits(text, false, '') : faker.location.zipCode();
+    }
+    if (has(tokens, ['address', 'street'])) return faker.location.streetAddress();
+    if (has(tokens, ['city'])) return faker.location.city();
+    if (has(tokens, ['state'])) return faker.location.state();
+    if (has(tokens, ['country'])) return faker.location.country();
+    if (has(tokens, ['phone', 'mobile', 'tel', 'telephone', 'fax'])) return phoneLike(original);
+    if (has(tokens, ['num', 'number', 'qty', 'quantity', 'count', 'amount', 'price', 'total', 'id', 'code', 'otp', 'age'])) {
+      return numberLike(original);
+    }
+    if (has(tokens, ['product'])) return faker.commerce.productName();
+    if (has(tokens, ['customer', 'company', 'organization', 'org', 'business', 'vendor'])) return faker.company.name();
+    if (has(tokens, ['note', 'comment', 'description', 'desc', 'details', 'remarks'])) return faker.lorem.sentence();
+    if (has(tokens, ['title', 'subject', 'label'])) return faker.lorem.words(3);
+    if (has(tokens, ['name', 'first', 'last', 'person', 'contact'])) {
+      if (has(tokens, ['last', 'surname', 'family']) && !has(tokens, ['first'])) return faker.person.lastName();
+      if (has(tokens, ['first', 'given']) && !has(tokens, ['last'])) return faker.person.firstName();
+      return faker.person.fullName();
+    }
+    if (text && countDigits(text) === text.length) return digits(text.length);
+    return faker.lorem.word() + digits(3);
+  }
+
+  // Never hands back the value it was given.
+  function fakeValue(field, original) {
+    let value = makeValue(field, original);
+    for (let attempt = 0; attempt < 5 && JSON.stringify(value) === JSON.stringify(original); attempt += 1) {
+      value = makeValue(field, original);
+    }
+    return value;
+  }
+
+  return function refresh(testInfo) {
+    const fields = fakerFields();
+    if (!fields || !loadFaker()) return;
+    const root = path.join(__dirname, '..');
+    const files = [path.join(root, 'test-data.json')];
+    if (testInfo && testInfo.file) {
+      const dir = path.dirname(testInfo.file);
+      const stem = path.basename(testInfo.file).replace(/[.](healed[.])?spec[.][cm]?[jt]s$/, '');
+      files.push(path.join(dir, stem + '.test-data.json'));
+    }
+    for (const file of new Set(files)) {
+      let data;
+      try { if (!fs.existsSync(file)) continue; data = require(file); } catch (_) { continue; }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
+      for (const name of Object.keys(fields)) {
+        if (Object.prototype.hasOwnProperty.call(data, name)) data[name] = fakeValue(name, data[name]);
+      }
+    }
+  };
+})();
+
 exports.test = base.extend({
+  // Runs before every test: fresh fake values for the faker fields.
+  freshFakerData: [async ({}, use, testInfo) => {
+    refreshFakerTestData(testInfo);
+    await use();
+  }, { auto: true }],
   browser: [async ({ browser }, use) => {
     await use(HEAL_ENABLED ? healingBrowserFor(browser) : browser);
   }, { scope: 'worker' }],

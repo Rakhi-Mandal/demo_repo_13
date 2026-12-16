@@ -164,7 +164,7 @@ function numberLike(original) {
 function phoneLike(original) {
   if (typeof original === 'number') return Number(faker.helpers.arrayElement(['6', '7', '8', '9']) + digits(9));
   if (typeof original === 'string' && countDigits(original) >= 7) {
-    return maskDigits(original, true, countDigits(original) === 10 ? '6789' : '');
+    return maskDigits(original, true, (countDigits(original) === 10 || original.indexOf('+91') === 0) ? '6789' : '');
   }
   return faker.phone.number();
 }
